@@ -918,3 +918,193 @@ yaml_path = cnf.PROJECT_ROOT / "resources/ehighways/links.yaml"
 
 plot_heavy_transport_mix_map(gdf, scenario="2030-1x-250-3h")
 plot_electricity_mix_map(gdf, yaml_path, scenario="2030-1x-250-3h")
+
+# %% Check ERS demand vs heavy duty transport demand
+
+ERS_scenarios = ["200", "250", "300"]
+ERS_truck_consumption = 1.8  # kWh/km
+
+
+def plot_ers_vs_heavy_duty_demand(
+    ers_scenario_list,
+    weeks=("2018-01-15", "2018-07-16"),  # Mondays, one winter and one summer week
+    truck_efficiency_kwh_per_km=1.8,
+    ers_eff=0.9,
+    n_cols=10,
+):
+    """
+    Plot, for every subregion, the ERS dynamic charging converted to vkm against the
+    total heavy-duty transport demand, for representative weeks. One figure per scenario.
+
+    - Demand: results/timeseries/heavy-duty-transport-demand.csv (2018, 100 Mvkm, negative -> abs)
+    - ERS: resources/ers_data/{scen}KW_HGV_DYN_STAT_FULL.csv (2024, kWh)
+      kWh -> 100 Mvkm: kWh * ers_eff / truck_efficiency_kwh_per_km / 1e8
+    - Alignment: by hour-of-year position (2024 and 2018 both start on Monday), so
+      weekdays stay aligned; the extra leap-year day drops off at the end of 2024.
+    """
+    demand = pd.read_csv(
+        cnf.PROJECT_ROOT / "results/timeseries/heavy-duty-transport-demand.csv",
+        parse_dates=["timesteps"],
+    ).set_index("timesteps")
+    demand = demand.abs()
+    regions = list(demand.columns)
+
+    week_windows = [
+        pd.date_range(pd.Timestamp(start), periods=168, freq="h") for start in weeks
+    ]
+    n_rows = int(np.ceil(len(regions) / n_cols))
+
+    for ers_scenario in ers_scenario_list:
+        df_ers = pd.read_csv(
+            cnf.PROJECT_ROOT / f"resources/ers_data/{ers_scenario}KW_HGV_DYN_STAT_FULL.csv"
+        )
+        df_ers = df_ers.iloc[: len(demand)]  # position-based alignment to 2018
+
+        ers_vkm = pd.DataFrame(index=demand.index)
+        for region in regions:
+            col = f"{region}_Dynamic_kWh"
+            if col in df_ers.columns:
+                ers_vkm[region] = (
+                    df_ers[col].to_numpy() * ers_eff / truck_efficiency_kwh_per_km / 1e8
+                )  # 100 Mvkm
+
+        fig, axes = plt.subplots(
+            n_rows, n_cols, figsize=(n_cols * 2.2, n_rows * 1.6), sharex=True
+        )
+
+        for ax, region in zip(axes.flat, regions):
+            for i, window in enumerate(week_windows):
+                x = np.arange(len(window)) + i * len(window)
+                ax.plot(x, demand.loc[window, region].to_numpy(), color="black", lw=0.6)
+                if region in ers_vkm.columns:
+                    ax.plot(x, ers_vkm.loc[window, region].to_numpy(), color="tab:red", lw=0.6)
+
+            ax.axvline(168, color="grey", ls=":", lw=0.5)
+            ax.set_title(region, fontsize=7, pad=2)
+            ax.tick_params(labelsize=5)
+            if region not in ers_vkm.columns:
+                ax.set_facecolor("#eeeeee")  # no ERS in this region
+
+        for ax in axes.flat[len(regions):]:
+            ax.set_axis_off()
+
+        axes.flat[0].set_xticks(
+            [84, 252], [pd.Timestamp(w).strftime("%d %b") for w in weeks]
+        )
+
+        legend_elements = [
+            Line2D([0], [0], color="black", lw=1, label="Heavy-duty demand"),
+            Line2D([0], [0], color="tab:red", lw=1, label="ERS dynamic"),
+        ]
+        fig.legend(handles=legend_elements, loc="upper right", fontsize=10)
+        fig.suptitle(
+            f"ERS dynamic vs heavy-duty demand - {ers_scenario} kW (100 Mvkm/h; grey = no ERS)",
+            fontsize=14,
+        )
+        fig.tight_layout(rect=(0, 0, 1, 0.98))
+
+        out_dir = cnf.PROJECT_ROOT / "results/figures"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_dir / f"ers_vs_heavy_duty_demand_{ers_scenario}.png", dpi=200)
+        plt.show()
+
+
+plot_ers_vs_heavy_duty_demand(
+    ERS_scenarios, truck_efficiency_kwh_per_km=ERS_truck_consumption
+)
+
+
+# %% Compare ERS scenarios (200, 250, 300 kW) with each other
+
+
+def plot_ers_scenarios_comparison(
+    ers_scenario_list,
+    weeks=("2018-01-15", "2018-07-16"),  # same weeks as plot_ers_vs_heavy_duty_demand
+    charge_type="Dynamic",
+    n_cols=8,
+):
+    """
+    Plot, for every ERS subregion, the raw ERS load (MWh/h) of each scenario for
+    representative weeks, and return the ratio of each scenario to the first one.
+
+    Rows are aligned by hour-of-year position (as in plot_ers_vs_heavy_duty_demand),
+    so the week start dates refer to the 2018 calendar.
+    """
+    ers = {}
+    for ers_scenario in ers_scenario_list:
+        df = pd.read_csv(
+            cnf.PROJECT_ROOT / f"resources/ers_data/{ers_scenario}KW_HGV_DYN_STAT_FULL.csv"
+        )
+        df = df.filter(like=f"_{charge_type}_kWh") / 1000  # kWh -> MWh
+        df.columns = [c.replace(f"_{charge_type}_kWh", "") for c in df.columns]
+        ers[ers_scenario] = df.iloc[:8760].reset_index(drop=True)
+
+    regions = list(ers[ers_scenario_list[0]].columns)
+    hours_2018 = pd.date_range("2018-01-01", periods=8760, freq="h")
+    week_positions = [
+        np.flatnonzero(hours_2018 == pd.Timestamp(start))[0] + np.arange(168)
+        for start in weeks
+    ]
+    colors = dict(zip(ers_scenario_list, ["tab:blue", "tab:orange", "tab:red"]))
+
+    n_rows = int(np.ceil(len(regions) / n_cols))
+    fig, axes = plt.subplots(
+        n_rows, n_cols, figsize=(n_cols * 2.4, n_rows * 1.7), sharex=True
+    )
+
+    for ax, region in zip(axes.flat, regions):
+        for i, pos in enumerate(week_positions):
+            x = np.arange(len(pos)) + i * len(pos)
+            for ers_scenario in ers_scenario_list:
+                ax.plot(
+                    x,
+                    ers[ers_scenario][region].to_numpy()[pos],
+                    color=colors[ers_scenario],
+                    lw=0.6,
+                )
+        ax.axvline(168, color="grey", ls=":", lw=0.5)
+        ax.set_title(region, fontsize=7, pad=2)
+        ax.tick_params(labelsize=5)
+
+    for ax in axes.flat[len(regions):]:
+        ax.set_axis_off()
+
+    axes.flat[0].set_xticks(
+        [84, 252], [pd.Timestamp(w).strftime("%d %b") for w in weeks]
+    )
+
+    legend_elements = [
+        Line2D([0], [0], color=colors[s], lw=1, label=f"{s} kW") for s in ers_scenario_list
+    ]
+    fig.legend(handles=legend_elements, loc="upper right", fontsize=10)
+    fig.suptitle(f"ERS {charge_type.lower()} load per scenario (MWh/h)", fontsize=14)
+    fig.tight_layout(rect=(0, 0, 1, 0.98))
+
+    out_dir = cnf.PROJECT_ROOT / "results/figures"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_dir / f"ers_scenarios_comparison_{charge_type.lower()}.png", dpi=200)
+    plt.show()
+
+    # Hour-by-hour ratio to the first scenario (only hours with non-zero load)
+    base = ers[ers_scenario_list[0]]
+    records = []
+    for ers_scenario in ers_scenario_list[1:]:
+        ratio = ers[ers_scenario].where(base > 0) / base.where(base > 0)
+        for region in regions:
+            r = ratio[region].dropna()
+            records.append(
+                {
+                    "scenario": f"{ers_scenario}/{ers_scenario_list[0]}",
+                    "locs": region,
+                    "annual_ratio": ers[ers_scenario][region].sum() / base[region].sum(),
+                    "hourly_min": r.min(),
+                    "hourly_max": r.max(),
+                    "hourly_std": r.std(),
+                }
+            )
+
+    return pd.DataFrame(records)
+
+
+df_ers_ratio = plot_ers_scenarios_comparison(ERS_scenarios)
+print(df_ers_ratio.groupby("scenario")[["annual_ratio", "hourly_min", "hourly_max", "hourly_std"]].describe().T)
